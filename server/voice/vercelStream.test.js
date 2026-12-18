@@ -119,6 +119,13 @@ test('Redis adapter uses expiring tickets, atomic consume and connection leases;
   assert.ok(!JSON.stringify(commands).includes('voice:ws:ticket:credential'))
   const failed = createStreamTickets(redisEnv, async () => { throw new Error('secret server failure') })
   await assert.rejects(failed.consume('credential'), { message: 'WebSocket credential storage is unavailable.', status: 503 })
+  const trimmed = createStreamTickets({ UPSTASH_REDIS_REST_URL: ' https://redis.example \n', UPSTASH_REDIS_REST_TOKEN: ' secret \n' },
+    async (target, options) => {
+      assert.equal(target, 'https://redis.example')
+      assert.equal(options.headers.Authorization, 'Bearer secret')
+      return new Response('<html>bad gateway</html>', { status: 502 })
+    })
+  await assert.rejects(trimmed.consume('credential'), { message: 'WebSocket credential storage is unavailable.', status: 503 })
 })
 
 test('missing Redis returns an actionable configuration error and health advertises streaming only when configured', async () => {

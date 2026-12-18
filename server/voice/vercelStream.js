@@ -10,27 +10,36 @@ const lifetimeMs = 290000 // Close before the Vercel function's 300-second limit
 const digest = value => createHash('sha256').update(value).digest('hex')
 
 export function hasStreamStorage(env = process.env) {
-  return !!((env.UPSTASH_REDIS_REST_URL || env.KV_REST_API_URL) &&
-    (env.UPSTASH_REDIS_REST_TOKEN || env.KV_REST_API_TOKEN))
+  return !!((env.UPSTASH_REDIS_REST_URL || env.KV_REST_API_URL)?.trim() &&
+    (env.UPSTASH_REDIS_REST_TOKEN || env.KV_REST_API_TOKEN)?.trim())
 }
 
 // Only short-lived credentials and connection leases are shared. Audio and
 // conversation history stay on the socket's instance and disappear on close.
 export function createStreamTickets(env = process.env, fetchImpl = fetch) {
-  const url = env.UPSTASH_REDIS_REST_URL || env.KV_REST_API_URL
-  const token = env.UPSTASH_REDIS_REST_TOKEN || env.KV_REST_API_TOKEN
-  if (!hasStreamStorage(env) || !url.startsWith('https://')) {
+  const url = (env.UPSTASH_REDIS_REST_URL || env.KV_REST_API_URL || '').trim()
+  const token = (env.UPSTASH_REDIS_REST_TOKEN || env.KV_REST_API_TOKEN || '').trim()
+  if (!url || !token || !url.startsWith('https://')) {
     throw new VoiceError('generation_failed', 'Configure UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for Vercel WebSockets.', 503)
   }
   async function command(args) {
+    let status
     try {
       const response = await fetchImpl(url, { method: 'POST', headers: {
         Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'
       }, body: JSON.stringify(args), signal: AbortSignal.timeout(5000), redirect: 'error' })
-      const body = await response.json()
-      if (!response.ok || body.error) throw new Error('Redis command failed')
+      status = response.status
+      const raw = typeof response.text === 'function' ? await response.text() : JSON.stringify(await response.json())
+      let body = null
+      try { body = raw ? JSON.parse(raw) : null } catch { /* Non-JSON response is reported via HTTP status below. */ }
+      if (!response.ok || !body || body.error) {
+        throw new Error(body?.error || `HTTP ${status}${raw ? `: ${raw.slice(0, 200)}` : ''}`)
+      }
       return body.result
-    } catch {
+    } catch (error) {
+      console.error('Vercel WebSocket Redis command failed', {
+        command: args[0], status, reason: error instanceof Error ? error.message : String(error)
+      })
       throw new VoiceError('generation_failed', 'WebSocket credential storage is unavailable.', 503, true)
     }
   }
