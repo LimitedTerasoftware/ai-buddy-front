@@ -37,8 +37,12 @@ export function createStreamTickets(env = process.env, fetchImpl = fetch) {
       }
       return body.result
     } catch (error) {
+      let host
+      try { host = new URL(url).hostname } catch { host = 'invalid-url' }
+      const cause = error && typeof error === 'object' && 'cause' in error ? error.cause : undefined
+      const causeText = cause instanceof Error ? `${cause.code ? `${cause.code}: ` : ''}${cause.message}` : cause ? String(cause) : undefined
       console.error('Vercel WebSocket Redis command failed', {
-        command: args[0], status, reason: error instanceof Error ? error.message : String(error)
+        command: args[0], host, status, reason: error instanceof Error ? error.message : String(error), ...(causeText ? { cause: causeText } : {})
       })
       throw new VoiceError('generation_failed', 'WebSocket credential storage is unavailable.', 503, true)
     }
