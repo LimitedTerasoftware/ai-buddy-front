@@ -1,5 +1,5 @@
 import { createServer } from 'node:http'
-import { randomBytes, createHash } from 'node:crypto'
+import { randomBytes, createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { VoiceCore } from './core.js'
 import { VoiceStore } from './store.js'
 import { createOpenAIProvider } from './provider.js'
@@ -8,10 +8,11 @@ import { VoiceError, readBody } from './protocol.js'
 
 const lifetimeMs = 290000 // Close before the Vercel function's 300-second limit.
 const digest = value => createHash('sha256').update(value).digest('hex')
+const hasRedisEnv = env => !!((env.UPSTASH_REDIS_REST_URL || env.KV_REST_API_URL)?.trim() &&
+  (env.UPSTASH_REDIS_REST_TOKEN || env.KV_REST_API_TOKEN)?.trim())
 
 export function hasStreamStorage(env = process.env) {
-  return !!((env.UPSTASH_REDIS_REST_URL || env.KV_REST_API_URL)?.trim() &&
-    (env.UPSTASH_REDIS_REST_TOKEN || env.KV_REST_API_TOKEN)?.trim())
+  return hasRedisEnv(env) || !!env.VOICE_TICKET_SECRET?.trim()
 }
 
 // Only short-lived credentials and connection leases are shared. Audio and
@@ -81,13 +82,65 @@ export function createStreamTickets(env = process.env, fetchImpl = fetch) {
   }
 }
 
+export function createSignedStreamTickets(env = process.env, fetchImpl = fetch) {
+  const secret = env.VOICE_TICKET_SECRET?.trim()
+  if (!secret) throw new VoiceError('generation_failed', 'Configure VOICE_TICKET_SECRET for fast signed WebSocket tickets.', 503)
+  const redis = hasRedisEnv(env) ? createStreamTickets(env, fetchImpl) : null
+  const consumed = new Map(), active = new Map()
+  const sign = payload => createHmac('sha256', secret).update(payload).digest('base64url')
+  const prune = now => {
+    for (const [id, exp] of consumed) if (exp <= now) consumed.delete(id)
+    for (const [key, set] of active) {
+      for (const [id, exp] of set) if (exp <= now) set.delete(id)
+      if (!set.size) active.delete(key)
+    }
+  }
+  return {
+    mint(ticket) {
+      const payload = Buffer.from(JSON.stringify({ ...ticket, jti: randomBytes(12).toString('base64url') })).toString('base64url')
+      return `${payload}.${sign(payload)}`
+    },
+    async issue() {},
+    async consume(credential) {
+      const dot = credential.indexOf('.')
+      if (dot <= 0) return null
+      const payload = credential.slice(0, dot), sig = credential.slice(dot + 1), expected = sign(payload)
+      if (sig.length !== expected.length || !timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null
+      const ticket = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
+      const now = Date.now()
+      prune(now)
+      if (!ticket?.jti || ticket.expires_at <= now || consumed.has(ticket.jti)) return null
+      consumed.set(ticket.jti, ticket.expires_at)
+      return ticket
+    },
+    async claim(ticket, credential) {
+      if (redis) return redis.claim(ticket, credential)
+      const now = Date.now()
+      prune(now)
+      const key = `${ticket.tenant_id}:${ticket.device_id}`
+      const set = active.get(key) || new Map()
+      if (set.size >= 2) throw new VoiceError('rate_limited', 'Maximum two WebSocket connections per device.', 429, true)
+      set.set(digest(credential), now + lifetimeMs)
+      active.set(key, set)
+    },
+    async release(ticket, credential) {
+      if (redis) return redis.release(ticket, credential)
+      active.get(`${ticket.tenant_id}:${ticket.device_id}`)?.delete(digest(credential))
+    }
+  }
+}
+
+function defaultStreamTickets(env = process.env) {
+  return env.VOICE_TICKET_SECRET?.trim() ? createSignedStreamTickets(env) : createStreamTickets(env)
+}
+
 export function streamOrigins(env = process.env) {
   return [...(env.FRONTEND_ORIGIN || '').split(',').map(origin => origin.trim()),
     'https://ai-buddy-two-iota.vercel.app',
     ...[env.VERCEL_URL, env.VERCEL_PROJECT_PRODUCTION_URL].filter(Boolean).map(host => `https://${host}`)]
 }
 
-export async function createVercelWebSocketSession(req, device, devices, env = process.env, tickets = createStreamTickets(env)) {
+export async function createVercelWebSocketSession(req, device, devices, env = process.env, tickets = defaultStreamTickets(env)) {
   if (!env.OPENAI_API_KEY) throw new VoiceError('generation_failed', 'Configure OPENAI_API_KEY on Vercel.', 503)
   const body = await readBody(req)
   if (body.session_id) throw new VoiceError('session_expired', 'Vercel WebSockets start a new conversation on reconnect. Omit session_id.', 409, true)
@@ -96,20 +149,23 @@ export async function createVercelWebSocketSession(req, device, devices, env = p
   const host = env.VERCEL_PROJECT_PRODUCTION_URL || env.VERCEL_URL
   const websocketUrl = env.VOICE_PUBLIC_WS_URL || (host && `wss://${host}/api/voice/stream`)
   if (!websocketUrl?.startsWith('wss://')) throw new VoiceError('generation_failed', 'Configure VOICE_PUBLIC_WS_URL=wss://YOUR_BACKEND/api/voice/stream.', 503)
-  const credential = randomBytes(32).toString('base64url'), expires_at = Date.now() + 60000
-  await tickets.issue(credential, {
+  const expires_at = Date.now() + 60000
+  const duplex = body.mode === 'realtime' || body.duplex === true || env.VOICE_WS_MODE === 'realtime'
+  const ticket = {
     tenant_id: device.tenant_id, device_id: device.device_id, token_sha256: device.token_sha256,
     body: { device_id: device.device_id, profile_id: ctx.profile_id, character_id: ctx.character.character_id,
-      session_id: ctx.session.session_id, language: ctx.language, speed: ctx.speed },
+      session_id: ctx.session.session_id, language: ctx.language, speed: ctx.speed, ...(duplex ? { duplex: true } : {}) },
     session: ctx.session, expires_at
-  })
+  }
+  const credential = tickets.mint ? tickets.mint(ticket) : randomBytes(32).toString('base64url')
+  await tickets.issue(credential, ticket)
   return { mode: 'vercel-websocket', session_id: ctx.session.session_id, websocket_url: websocketUrl,
     session_credential: credential, expires_at, websocket_subprotocols: ['voice.v1', `ticket.${credential}`],
     session_persistence: 'connection', reconnect_supported: false, connection_max_duration_ms: lifetimeMs,
-    idempotency_scope: 'connection', ...core.contract() }
+    idempotency_scope: 'connection', duplex, live_api: duplex, ...core.contract() }
 }
 
-export function createVercelStreamServer(env = process.env, { tickets, provider } = {}) {
+export function createVercelStreamServer(env = process.env, { tickets, provider, connectUpstream } = {}) {
   const active = new Set()
   const server = createServer((_req, res) => {
     res.writeHead(426, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Upgrade: 'websocket' })
@@ -122,11 +178,11 @@ export function createVercelStreamServer(env = process.env, { tickets, provider 
       const path = new URL(req.url, 'http://localhost').pathname
       const protocols = (req.headers['sec-websocket-protocol'] || '').split(',').map(value => value.trim())
       credential = protocols.find(value => value.startsWith('ticket.'))?.slice(7)
-      if (path !== '/api/voice/stream' || !protocols.includes('voice.v1') || !/^[A-Za-z0-9_-]{43}$/.test(credential || '') ||
+      if (path !== '/api/voice/stream' || !protocols.includes('voice.v1') || !/^[A-Za-z0-9_-]{43}(?:\.[A-Za-z0-9_-]{43})?$/.test(credential || '') ||
         (req.headers.origin && !streamOrigins(env).includes(req.headers.origin))) {
         throw new VoiceError('unauthorized_device', 'Invalid WebSocket handshake.', 401)
       }
-      storage = tickets || createStreamTickets(env)
+      storage = tickets || defaultStreamTickets(env)
       ticket = await storage.consume(credential)
       if (!ticket || ticket.expires_at <= Date.now()) throw new VoiceError('unauthorized_device', 'Credential expired or already used.', 401)
       const devices = JSON.parse(env.VOICE_DEVICES || '[]')
@@ -142,7 +198,7 @@ export function createVercelStreamServer(env = process.env, { tickets, provider 
       claimed = true
       if (socket.destroyed) throw new Error('Client disconnected')
       const localTicket = { device, deviceKey: `${device.tenant_id}:${device.device_id}`, body: ticket.body, expires_at: ticket.expires_at }
-      inner = createVoiceService({ core, devices, allowedOrigins: streamOrigins(env), initialTickets: [[credential, localTicket]] })
+      inner = createVoiceService({ core, devices, allowedOrigins: streamOrigins(env), initialTickets: [[credential, localTicket]], env, connectUpstream })
       active.add(inner)
       const timer = setTimeout(() => socket.destroy(), lifetimeMs)
       timer.unref()

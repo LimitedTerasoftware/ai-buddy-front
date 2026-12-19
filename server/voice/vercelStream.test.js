@@ -160,3 +160,25 @@ test('backend cannot recursively proxy voice requests to its own deployment', as
   assert.equal(response.code, 503)
   assert.match(response.body.error.message, /must not point to this same deployment/)
 })
+
+test('signed HMAC tickets issue without Redis round-trips and enforce single-use and integrity', async t => {
+  let fetchCalled = false
+  t.mock.method(globalThis, 'fetch', async () => { fetchCalled = true; return Response.json({ result: 'OK' }) })
+  const signedEnv = { ...env, VOICE_TICKET_SECRET: 'super-secret-signing-key', VOICE_WS_MODE: 'realtime' }
+  const response = { status(code) { this.code = code; return this }, json(body) { this.body = body } }
+  await handleServerlessVoice({ ...req(metadata), headers: { ...req(metadata).headers, authorization: 'Bearer device-token' } },
+    response, '/api/voice/websocket', signedEnv)
+  assert.equal(fetchCalled, false)
+  assert.equal(response.code, 200)
+  assert.equal(response.body.duplex, true)
+  assert.equal(response.body.live_api, true)
+  const { createSignedStreamTickets } = await import('./vercelStream.js')
+  const tickets = createSignedStreamTickets(signedEnv)
+  const ticket = { tenant_id: 'account-1', device_id: 'device-1', token_sha256: device.token_sha256,
+    body: { ...metadata, session_id: 's-1', speed: 0.85 }, session: { session_id: 's-1' }, expires_at: Date.now() + 60000 }
+  const token = tickets.mint(ticket)
+  assert.equal((await tickets.consume(`${token.slice(0, -1)}X`)), null)
+  const consumed = await tickets.consume(token)
+  assert.equal(consumed.device_id, 'device-1')
+  assert.equal(await tickets.consume(token), null)
+})

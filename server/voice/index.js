@@ -29,7 +29,7 @@ export function startVoiceServer(env = process.env) {
   const store = new VoiceStore(resolve(env.VOICE_STORE_PATH || '.voice-data/state.json'))
   store.prune()
   const core = new VoiceCore({ store, devices, provider: createOpenAIProvider(env) })
-  const server = createVoiceService({ core, devices, admins, websocketUrl,
+  const server = createVoiceService({ core, devices, admins, websocketUrl, env,
     allowedOrigins: (env.FRONTEND_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173').split(',').map(origin => origin.trim()) })
   server.listen(Number(env.VOICE_PORT || 8787), env.VOICE_HOST || '127.0.0.1', () => console.info('Voice service listening'))
   return server

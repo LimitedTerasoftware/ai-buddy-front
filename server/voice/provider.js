@@ -40,12 +40,66 @@ export function createOpenAIProvider(env = process.env, fetchImpl = fetch) {
       return !data.results[0].flagged
     },
     async generate(messages, signal) {
-      const data = await (await request('chat/completions', {
-        model: models.llm, messages, max_completion_tokens: 500
-      }, signal)).json()
-      const text = data.choices?.[0]?.message?.content
-      if (typeof text !== 'string' || !text.trim()) throw new VoiceError('generation_failed', 'No response was generated.', 502, true)
-      return { text: text.trim().slice(0, 4096), usage: data.usage }
+      const response = await request('chat/completions', {
+        model: models.llm, messages, max_completion_tokens: Number(env.OPENAI_MAX_COMPLETION_TOKENS || 150),
+        stream: true, stream_options: { include_usage: true }
+      }, signal)
+      const contentType = response.headers?.get?.('content-type') || ''
+      if (!contentType.includes('text/event-stream')) {
+        const data = await response.json()
+        const text = data.choices?.[0]?.message?.content
+        if (typeof text !== 'string' || !text.trim()) throw new VoiceError('generation_failed', 'No response was generated.', 502, true)
+        return { text: text.trim().slice(0, 4096), usage: data.usage }
+      }
+      let text = '', usage, buffer = ''
+      const decoder = new TextDecoder()
+      for await (const chunk of response.body) {
+        buffer += decoder.decode(chunk, { stream: true })
+        let idx
+        while ((idx = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, idx).trim(); buffer = buffer.slice(idx + 1)
+          if (!line.startsWith('data:')) continue
+          const payload = line.slice(5).trim()
+          if (!payload || payload === '[DONE]') continue
+          const parsed = JSON.parse(payload)
+          if (parsed.usage) usage = parsed.usage
+          const delta = parsed.choices?.[0]?.delta?.content
+          if (typeof delta === 'string') text += delta
+        }
+      }
+      if (!text.trim()) throw new VoiceError('generation_failed', 'No response was generated.', 502, true)
+      return { text: text.trim().slice(0, 4096), ...(usage ? { usage } : {}) }
+    },
+    async *generateStream(messages, signal) {
+      const response = await request('chat/completions', {
+        model: models.llm, messages, max_completion_tokens: Number(env.OPENAI_MAX_COMPLETION_TOKENS || 150),
+        stream: true, stream_options: { include_usage: true }
+      }, signal)
+      const contentType = response.headers?.get?.('content-type') || ''
+      if (!contentType.includes('text/event-stream')) {
+        const data = await response.json()
+        const text = data.choices?.[0]?.message?.content
+        if (typeof text !== 'string' || !text.trim()) throw new VoiceError('generation_failed', 'No response was generated.', 502, true)
+        yield { delta: text.trim().slice(0, 4096), usage: data.usage }
+        return
+      }
+      let buffer = '', emitted = false
+      const decoder = new TextDecoder()
+      for await (const chunk of response.body) {
+        buffer += decoder.decode(chunk, { stream: true })
+        let idx
+        while ((idx = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, idx).trim(); buffer = buffer.slice(idx + 1)
+          if (!line.startsWith('data:')) continue
+          const payload = line.slice(5).trim()
+          if (!payload || payload === '[DONE]') continue
+          const parsed = JSON.parse(payload)
+          const delta = parsed.choices?.[0]?.delta?.content
+          if (typeof delta === 'string' && delta) { emitted = true; yield { delta } }
+          if (parsed.usage) yield { usage: parsed.usage }
+        }
+      }
+      if (!emitted) throw new VoiceError('generation_failed', 'No response was generated.', 502, true)
     },
     async *speak(text, character, speed, signal) {
       const response = await request('audio/speech', {

@@ -4,8 +4,9 @@ import { WebSocketServer, WebSocket } from 'ws'
 import { DEFAULT_CHARACTER, PERSONALITIES, SKILLS } from './core.js'
 import { VoiceError, authenticate, verifyToken, errorBody, readBody, identifier, decodeAudio,
   pcmToWav, MAX_AUDIO_BYTES } from './protocol.js'
+import { createRealtimeBridge } from './realtimeBridge.js'
 
-export function createVoiceService({ core, devices, admins = [], websocketUrl, allowedOrigins = [], initialTickets = [] }) {
+export function createVoiceService({ core, devices, admins = [], websocketUrl, allowedOrigins = [], initialTickets = [], env = process.env, connectUpstream }) {
   const tickets = new Map(initialTickets), connected = new Map(), sockets = new Set()
   const store = core.store
   function send(res, status, data) {
@@ -119,10 +120,13 @@ export function createVoiceService({ core, devices, admins = [], websocketUrl, a
         if ([...tickets.values()].filter(ticket => ticket.deviceKey === deviceKey).length >= 4) throw new VoiceError('rate_limited', 'Too many pending connections.', 429, true)
         const ctx = core.context(device, body)
         const credential = randomBytes(32).toString('base64url'), expires_at = Date.now() + 60000
+        const duplex = body.mode === 'realtime' || body.duplex === true || env.VOICE_WS_MODE === 'realtime'
         tickets.set(credential, { device, deviceKey, body: { device_id: device.device_id, profile_id: ctx.profile_id,
-          character_id: ctx.character.character_id, session_id: ctx.session.session_id, language: ctx.language, speed: ctx.speed }, expires_at })
+          character_id: ctx.character.character_id, session_id: ctx.session.session_id, language: ctx.language, speed: ctx.speed,
+          ...(duplex ? { duplex: true } : {}) }, expires_at })
         return send(res, 200, { mode: 'websocket', session_id: ctx.session.session_id, websocket_url: websocketUrl,
-          session_credential: credential, expires_at, websocket_subprotocols: ['voice.v1', `ticket.${credential}`], ...core.contract() })
+          session_credential: credential, expires_at, websocket_subprotocols: ['voice.v1', `ticket.${credential}`],
+          duplex, live_api: duplex, ...core.contract() })
       }
       if (!body.audio && !body.audio_base64) throw new VoiceError('invalid_audio', 'Upload audio with device_id, profile_id, character_id and request_id. Instructions alone do not submit an utterance.')
       const audio = Buffer.isBuffer(body.audio) ? body.audio : decodeAudio(body.audio_base64)
@@ -151,7 +155,7 @@ export function createVoiceService({ core, devices, admins = [], websocketUrl, a
   })
   wss.on('connection', (ws, ticket) => {
     sockets.add(ws); connected.set(ticket.deviceKey, (connected.get(ticket.deviceKey) || 0) + 1)
-    let ready = false, audio = [], bytes = 0, sequence = 0, lastSeen = Date.now(), turnStart = 0, active = null, alive = true
+    let ready = false, audio = [], bytes = 0, sequence = 0, lastSeen = Date.now(), turnStart = 0, active = null, alive = true, bridge = null
     const expiresAt = Date.now() + 900000
     const emit = event => {
       if (ws.readyState !== WebSocket.OPEN) throw new VoiceError('response_cancelled', 'Connection closed.', 409, true)
@@ -184,11 +188,37 @@ export function createVoiceService({ core, devices, admins = [], websocketUrl, a
               throw new VoiceError('unsupported_format', 'Audio settings must match the negotiated contract.')
             }
           }
-          core.context(ticket.device, ticket.body)
+          const ctx = core.context(ticket.device, ticket.body)
+          if (ticket.body.duplex) {
+            bridge = createRealtimeBridge({
+              ticket, character: ctx.character,
+              memories: store.data.memories[`${ticket.device.tenant_id}:${ctx.profile_id}`] || [],
+              env, emit, connectUpstream
+            })
+          }
           ready = true
-          await emit({ type: 'session.ready', session_id: ticket.body.session_id, connection_expires_at: expiresAt, ...contract }); return
+          await emit({ type: 'session.ready', session_id: ticket.body.session_id, connection_expires_at: expiresAt,
+            ...(bridge ? { duplex: true, live_api: true } : {}), ...contract }); return
         }
         if (!ready) throw new VoiceError('session_not_ready', 'Send session.start first.', 409, true)
+        if (bridge) {
+          if (event.type === 'response.cancel') { bridge.cancel(); sequence = 0; return }
+          if (event.type === 'audio.input') {
+            if (!Number.isInteger(event.sequence) || (event.sequence !== sequence && !(event.sequence === 0 && sequence > 0))) {
+              throw new VoiceError('invalid_sequence', 'Audio sequence must start at zero and increase by one.', 409, true)
+            }
+            const chunk = decodeAudio(event.data, 3200)
+            if (chunk.length < 640 || chunk.length % 2) throw new VoiceError('invalid_audio', 'Each chunk must contain 20–100 ms of PCM16 audio.')
+            sequence = event.sequence + 1
+            bridge.sendAudio(chunk); return
+          }
+          if (event.type === 'audio.input.end') {
+            const request_id = identifier(event.request_id, 'request_id')
+            sequence = 0
+            bridge.commitTurn(request_id); return
+          }
+          throw new VoiceError('unknown_event', 'Event type is not supported.')
+        }
         if (event.type === 'response.cancel') {
           active?.abort(new VoiceError('response_cancelled', 'Response cancelled.', 409, true)); reset(); return
         }
@@ -223,18 +253,19 @@ export function createVoiceService({ core, devices, admins = [], websocketUrl, a
         }
         throw new VoiceError('unknown_event', 'Event type is not supported.')
       } catch (error) {
-        if (!active) reset()
+        if (!active && !bridge) reset()
         report(error, event?.request_id)
       }
     })
     const heartbeat = setInterval(() => {
       if (!alive || Date.now() > expiresAt || Date.now() - lastSeen > 120000 || ticket.device.revoked) { ws.terminate(); return }
-      if (turnStart && Date.now() - turnStart > 35000) { reset(); report(new VoiceError('too_long', 'Input timed out. Restart the turn.', 408, true)) }
+      if (!bridge && turnStart && Date.now() - turnStart > 35000) { reset(); report(new VoiceError('too_long', 'Input timed out. Restart the turn.', 408, true)) }
       alive = false; ws.ping()
     }, 20000)
     ws.on('error', () => {})
     ws.on('close', () => {
       clearInterval(heartbeat); active?.abort(new VoiceError('response_cancelled', 'Connection closed. Restart the turn.', 409, true))
+      bridge?.close()
       reset(); sockets.delete(ws)
       const count = (connected.get(ticket.deviceKey) || 1) - 1
       if (count) connected.set(ticket.deviceKey, count); else connected.delete(ticket.deviceKey)

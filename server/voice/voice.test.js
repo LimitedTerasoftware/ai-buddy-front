@@ -272,3 +272,23 @@ test('Vercel proxy preserves device credentials and upload bytes; fails clearly 
   await proxyVoiceRequest({ method: 'POST', headers: {} }, res, '/api/voice/websocket')
   assert.equal(res.code, 503); assert.equal(res.body.error.code, 'generation_failed')
 })
+
+test('OpenAI streaming LLM and sentence-pipelined TTS produce complete response and audio', async () => {
+  const sse = [
+    'data: {"choices":[{"delta":{"content":"Hello buddy! "}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"Let us play."}}]}\n\n',
+    'data: {"choices":[],"usage":{"total_tokens":9}}\n\n',
+    'data: [DONE]\n\n'
+  ].join('')
+  const provider = createOpenAIProvider({ OPENAI_API_KEY: 'server-only' }, async url => {
+    if (url.endsWith('transcriptions')) return Response.json({ text: 'Hi Buddy' })
+    if (url.endsWith('moderations')) return Response.json({ results: [{ flagged: false }] })
+    if (url.endsWith('completions')) return new Response(sse, { headers: { 'content-type': 'text/event-stream' } })
+    return new Response(Buffer.alloc(2400))
+  })
+  const core = new VoiceCore({ store: new VoiceStore(), provider, devices: [device], log: () => {} })
+  const result = await core.turn(device, { ...metadata, request_id: 'stream-1' }, wav)
+  assert.equal(result.response_text, 'Hello buddy! Let us play.')
+  assert.equal(result.usage.total_tokens, 9)
+  assert.equal(Buffer.from(result.response_audio.data, 'base64').length, 4800)
+})
